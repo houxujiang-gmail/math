@@ -1,8 +1,6 @@
 name: Track upstream branches
 
 on:
-  schedule:
-    - cron: '41 * * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -70,12 +68,87 @@ jobs:
           }"""
           
           
+          MAX_ERROR_BODY = 65536
+          ERROR_TYPES = frozenset({"FORBIDDEN", "UNAUTHORIZED", "NOT_FOUND", "UNPROCESSABLE", "CONFLICT", "RATE_LIMITED"})
+          
+          
+          def classify_server_error(http_status=None, parsed=None, raw_error_body=None, *, transport_failed=False):
+              status = http_status if isinstance(http_status, int) and 100 <= http_status <= 599 else None
+              base = {"http_status": status, "server_classification": "UNCLASSIFIED_SERVER_REJECTION",
+                      "graphql_error_types": [], "error_body_parseable": isinstance(parsed, dict)}
+              if transport_failed and status is None:
+                  return {**base, "server_classification": "TRANSPORT_OUTCOME_UNKNOWN"}
+              if parsed is None and isinstance(raw_error_body, bytes) and len(raw_error_body) <= MAX_ERROR_BODY:
+                  try:
+                      parsed = json.loads(raw_error_body)
+                      base["error_body_parseable"] = isinstance(parsed, dict)
+                  except (ValueError, UnicodeError):
+                      parsed = None
+              errors = parsed.get("errors", []) if isinstance(parsed, dict) else []
+              if not isinstance(errors, list):
+                  errors = []
+              messages = []
+              types = set()
+              for item in errors[:32]:
+                  if not isinstance(item, dict):
+                      continue
+                  kind = item.get("type")
+                  if isinstance(kind, str) and kind in ERROR_TYPES:
+                      types.add(kind)
+                  message = item.get("message")
+                  if isinstance(message, str):
+                      messages.append(message[:8192].lower())
+              if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+                  messages.append(parsed["message"][:8192].lower())
+              text = "\n".join(messages)
+              base["graphql_error_types"] = sorted(types)
+              # Only explicit server wording qualifies; repository contents are not evidence.
+              if (("workflow" in text and "refusing to allow" in text)
+                      or "without workflows permission" in text
+                      or "without `workflows` permission" in text
+                      or "without workflow scope" in text):
+                  code = "WORKFLOW_FILE_PERMISSION_REQUIRED"
+              elif "resource not accessible by integration" in text:
+                  code = "INTEGRATION_ACCESS_DENIED"
+              elif "write access to repository not granted" in text:
+                  code = "REPOSITORY_WRITE_DENIED"
+              elif "repository rule violations found" in text or "gh013" in text:
+                  code = "REPOSITORY_RULE_DENIED"
+              elif "protected branch update failed" in text or "gh006" in text:
+                  code = "PROTECTED_REF_DENIED"
+              elif "old oid" in text and ("mismatch" in text or "expected" in text):
+                  code = "REF_OLD_OID_MISMATCH"
+              elif "object does not exist" in text or "could not resolve to a commit" in text:
+                  code = "TARGET_COMMIT_UNAVAILABLE"
+              elif status == 401:
+                  code = "AUTHENTICATION_DENIED"
+              elif status == 429 or "RATE_LIMITED" in types:
+                  code = "RATE_LIMIT_REJECTED"
+              elif status is not None and 500 <= status <= 599:
+                  code = "REMOTE_SERVER_FAILURE"
+              elif status == 403:
+                  code = "AUTHORIZATION_DENIED_UNCLASSIFIED"
+              elif status == 404:
+                  code = "RESOURCE_NOT_FOUND_OR_HIDDEN"
+              elif status == 409:
+                  code = "REF_CONFLICT_UNCLASSIFIED"
+              elif status == 422:
+                  code = "VALIDATION_DENIED_UNCLASSIFIED"
+              else:
+                  code = "UNCLASSIFIED_SERVER_REJECTION"
+              return {**base, "server_classification": code}
+          
+          
           class SyncError(Exception):
               pass
           
           
           class MutationError(SyncError):
               """A mutation may have reached the server; never automatically retry it."""
+          
+              def __init__(self, message, *, diagnostics=None):
+                  super().__init__(message)
+                  self.diagnostics = diagnostics if diagnostics is not None else classify_server_error()
           
           
           @dataclass(frozen=True)
@@ -170,10 +243,27 @@ jobs:
                       if len(body) > 8 * 1024 * 1024:
                           raise ValueError("oversize")
                       value = json.loads(body)
+                  except urllib.error.HTTPError as error:
+                      try:
+                          error_body = error.read(MAX_ERROR_BODY + 1)
+                      except (OSError, ValueError):
+                          error_body = None
+                      diagnostics = classify_server_error(error.code,
+                          raw_error_body=error_body)
+                      if mutation:
+                          raise MutationError("GitHub API request failed; raw response suppressed.",
+                              diagnostics=diagnostics) from None
+                      raise SyncError("GitHub API request failed; raw response suppressed.") from None
                   except (urllib.error.URLError, OSError, ValueError):
-                      raise error_type("GitHub API request failed; raw response suppressed.") from None
+                      if mutation:
+                          raise MutationError("GitHub API request failed; raw response suppressed.",
+                              diagnostics=classify_server_error(transport_failed=True)) from None
+                      raise SyncError("GitHub API request failed; raw response suppressed.") from None
                   if not isinstance(value, dict) or value.get("errors") or not isinstance(value.get("data"), dict):
-                      raise error_type("GitHub rejected the API operation or returned invalid data; no permission escalation or fallback is attempted.")
+                      if mutation:
+                          raise MutationError("GitHub rejected the API operation or returned invalid data; no permission escalation or fallback is attempted.",
+                              diagnostics=classify_server_error(200, parsed=value))
+                      raise SyncError("GitHub rejected the API operation or returned invalid data; no permission escalation or fallback is attempted.")
                   return value["data"]
           
               def snapshot(self, full_name):
@@ -293,8 +383,12 @@ jobs:
               for repo in (fork, parent):
                   if not isinstance(repo.get("id"), str) or not repo["id"]:
                       raise SyncError("Repository node ID is missing.")
-                  if repo.get("isArchived") is not False or repo.get("isDisabled") is not False:
-                      raise SyncError("An archived, disabled or malformed repository needs review.")
+                  if repo.get("isDisabled") is not False:
+                      raise SyncError("A disabled or malformed repository needs review.")
+              if fork.get("isArchived") is not False:
+                  raise SyncError("The fork is archived or has malformed archive status; no writable destination is available.")
+              if type(parent.get("isArchived")) is not bool:
+                  raise SyncError("Upstream archive-status metadata is malformed.")
               parent_default = parent.get("defaultBranchRef")
               if not isinstance(parent_default, dict) or not valid_branch(parent_default.get("name")) or "refs/heads/" + parent_default["name"] not in upstream_snapshot["refs"]:
                   raise SyncError("Upstream default branch is missing from the complete head snapshot.")
@@ -315,6 +409,7 @@ jobs:
               validate_metadata(config, fork, parent)
               plan = build_plan(fork["refs"], parent["refs"], namespace_reserved=config.get("namespace_reserved", False))
               report({"mode": mode, "fork": config["fork"], "parent": config["parent"], "plan": asdict(plan),
+                      "upstream_archived": parent["metadata"]["isArchived"],
                       "git_objects_downloaded": 0, "blob_or_lfs_requests": 0})
               if mode == "audit":
                   report({"result": "Audit complete; no mutation attempted."})
@@ -330,7 +425,7 @@ jobs:
               expected.update({u.name: u.afterOid for u in plan.updates})
               try:
                   client.update_refs(fork["metadata"]["id"], plan.updates)
-              except MutationError:
+              except MutationError as error:
                   # A lost response can follow a successful server commit. Read only;
                   # never retry or roll back a transaction after an ambiguous response.
                   outcome = "unknown; read-only inspection required"
@@ -340,7 +435,8 @@ jobs:
                   except Exception:
                       pass
                   report({"result": "STOPPED after mutation error", "reconciliation": outcome,
-                          "mutation_retried": False, "rolled_back": False})
+                          "mutation_retried": False, "rolled_back": False,
+                          "server_diagnostics": error.diagnostics})
                   raise SyncError("Atomic mutation failed or its response was ambiguous; no retry or permission escalation attempted.") from None
               fork_after, parent_after = client.snapshot(config["fork"]), client.snapshot(config["parent"])
               validate_metadata(config, fork_after, parent_after)
