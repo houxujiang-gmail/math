@@ -1,6 +1,9 @@
 name: Track upstream branches
 
 on:
+  push:
+    branches: ['main']
+    paths: ['.github/workflows/github-upstream-tracker.yml']
   workflow_dispatch:
     inputs:
       mode:
@@ -19,7 +22,7 @@ concurrency:
 
 jobs:
   track:
-    if: "github.repository_id == '1408835558' && endsWith(github.workflow_ref, '@refs/heads/main')"
+    if: "github.repository_id == '1408835558' && github.workflow_ref == 'houxujiang-gmail/math/.github/workflows/github-upstream-tracker.yml@refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.deleted == false && github.event.head_commit.message == 'ci: run math upstream diagnostic 2c9cce5045f941ff83d2625af47485f4'))"
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -482,8 +485,89 @@ jobs:
           }
           JSON
       - name: Audit or apply the approved tracking plan
+        if: github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           GH_WRITE_TOKEN: ${{ github.token }}
           UPSTREAM_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'apply' }}
+        run: python3 "$RUNNER_TEMP/upstream-sync.py" "$RUNNER_TEMP/upstream-config.json"
+      - name: Audit the one-time push diagnostic before any mutation
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_WRITE_TOKEN: ${{ github.token }}
+          UPSTREAM_MODE: audit
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/upstream-sync.py" "$RUNNER_TEMP/upstream-config.json" > "$RUNNER_TEMP/math-push-audit.json"
+          env -u GH_WRITE_TOKEN python3 - "$RUNNER_TEMP/math-push-audit.json" <<'AUDIT_GATE'
+          """Validate only the frozen trusted audit program's JSON stdout; no network or mutation."""
+          import json
+          from pathlib import Path
+          import re
+          import sys
+          
+          MAX_AUDIT_BYTES = 2 * 1024 * 1024
+          
+          
+          class AuditGateError(Exception):
+              pass
+          
+          
+          def validate_audit_stdout(text):
+              if not isinstance(text, str) or len(text.encode("utf-8")) > MAX_AUDIT_BYTES:
+                  raise AuditGateError("Audit proof size or type is invalid.")
+              decoder, records, offset = json.JSONDecoder(), [], 0
+              try:
+                  while offset < len(text):
+                      while offset < len(text) and text[offset].isspace():
+                          offset += 1
+                      if offset == len(text):
+                          break
+                      value, offset = decoder.raw_decode(text, offset)
+                      if not isinstance(value, dict):
+                          raise ValueError("record")
+                      records.append(value)
+              except (ValueError, UnicodeError):
+                  raise AuditGateError("Audit proof is not the expected JSON sequence.") from None
+              if len(records) != 2:
+                  raise AuditGateError("Audit proof has unexpected record count.")
+              preview, done = records
+              plan = preview.get("plan")
+              if (preview.get("mode"), preview.get("fork"), preview.get("parent")) != (
+                      "audit", "houxujiang-gmail/math", "openai/math") or not isinstance(plan, dict):
+                  raise AuditGateError("Audit identity or mode proof is invalid.")
+              if done != {"result": "Audit complete; no mutation attempted."} or plan.get("blockers") != []:
+                  raise AuditGateError("Audit did not prove an unblocked non-mutating plan.")
+              updates = plan.get("updates")
+              if not isinstance(updates, list) or len(updates) > 1000:
+                  raise AuditGateError("Audit update plan is invalid.")
+              seen = set()
+              for item in updates:
+                  if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                          or not item["name"].startswith("refs/heads/upstream/") or item["name"] == "refs/heads/upstream/"
+                          or item["name"] in seen or item.get("force") is not False
+                          or not isinstance(item.get("beforeOid"), str) or not re.fullmatch(r"[0-9a-f]{40}", item["beforeOid"])
+                          or not isinstance(item.get("afterOid"), str) or not re.fullmatch(r"[0-9a-f]{40}", item["afterOid"])
+                          or item["afterOid"] == "0" * 40):
+                      raise AuditGateError("Audit update boundary proof is invalid.")
+                  seen.add(item["name"])
+              return {"audit_gate": "passed", "planned_upstream_updates": len(updates), "blockers": 0,
+                      "no_mutation_proved": True}
+          
+          
+          if __name__ == "__main__":
+              try:
+                  result = validate_audit_stdout(Path(sys.argv[1]).read_text(encoding="utf-8"))
+                  print(json.dumps(result, sort_keys=True))
+              except Exception:
+                  print("One-time audit gate failed; details suppressed.")
+                  raise SystemExit(1)
+          AUDIT_GATE
+      - name: Apply the one-time push diagnostic only after verified audit
+        if: github.event_name == 'push' && success()
+        shell: bash
+        env:
+          GH_WRITE_TOKEN: ${{ github.token }}
+          UPSTREAM_MODE: apply
         run: python3 "$RUNNER_TEMP/upstream-sync.py" "$RUNNER_TEMP/upstream-config.json"
